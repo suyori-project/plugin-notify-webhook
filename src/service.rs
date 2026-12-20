@@ -1,6 +1,7 @@
 //! ConnectRPC `PluginLifecycle` and `NotificationsPluginService` implementations.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use suyori_contracts::CONTRACT_VERSION;
 use suyori_contracts::buffa::{EnumValue, MessageField};
@@ -16,8 +17,9 @@ use suyori_contracts::suyori::plugin::v1::{
 };
 use suyori_plugin_sdk::{ConfigValidation, HealthReport, ManifestBuilder, PluginLifecycle};
 
-use crate::config::WebhookNotifyConfig;
+use crate::config::{WebhookNotifyConfig, file_path};
 use crate::webhook::{self, WebhookDeliveryError};
+use crate::{delivery, policy};
 
 /// Plugin manifest identifier registered with Suyori Core.
 pub const PLUGIN_ID: &str = "notify_webhook";
@@ -35,34 +37,47 @@ pub struct WebhookNotifyPlugin {
 struct WebhookNotifyInner {
     manifest: PluginManifest,
     config: WebhookNotifyConfig,
-    http: Result<reqwest::Client, String>,
+    http: Result<reqwest::Client, reqwest::Error>,
+    failed: Mutex<BTreeSet<String>>,
 }
 
 impl WebhookNotifyPlugin {
     /// Construct a new [`WebhookNotifyPlugin`] from declarative configuration.
     pub fn new(config: WebhookNotifyConfig) -> Self {
-        let manifest = build_manifest(&config);
-        // Disable redirects so a configured allowlisted endpoint cannot redirect to disallowed hosts.
-        let http = reqwest::Client::builder()
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| format!("failed to construct HTTP client: {err}"));
+        let http = policy::http(&config).build();
+        Self::with_client(config, http)
+    }
 
+    fn with_client(
+        config: WebhookNotifyConfig,
+        http: Result<reqwest::Client, reqwest::Error>,
+    ) -> Self {
         Self {
             inner: Arc::new(WebhookNotifyInner {
-                manifest,
+                manifest: build_manifest(&config),
                 config,
                 http,
+                failed: Mutex::default(),
             }),
         }
     }
 
-    fn http_client(&self) -> Result<&reqwest::Client, ConnectError> {
-        self.inner
-            .http
-            .as_ref()
-            .map_err(|msg| ConnectError::internal(msg.clone()))
+    fn record_result(&self, channel: &str, delivered: bool) {
+        // Only configured channel names may enter the set, even if callers
+        // use arbitrary casing for the default channel.
+        let key = self
+            .inner
+            .config
+            .channel_urls
+            .get_key_value(channel.trim())
+            .map_or("", |(name, _)| name.as_str());
+        if let Ok(mut failed) = self.inner.failed.lock() {
+            if delivered {
+                failed.remove(key);
+            } else {
+                failed.insert(key.to_owned());
+            }
+        }
     }
 }
 
@@ -72,47 +87,34 @@ impl PluginLifecycle for WebhookNotifyPlugin {
     }
 
     async fn health_check(&self) -> HealthReport {
-        if self.http_client().is_err() {
+        if self.inner.http.is_err() {
             return HealthReport::unhealthy("HTTP client initialization failed");
         }
-
-        if let Err(err) = self.inner.config.validate() {
-            return HealthReport::unhealthy(format!("invalid webhook configuration: {err}"));
+        let config = &self.inner.config;
+        if config.validate().is_err() {
+            return HealthReport::unhealthy("invalid webhook configuration");
+        }
+        if config.default_url.is_none() && config.channel_urls.is_empty() {
+            return HealthReport::unhealthy("no webhook target configured");
+        }
+        if config.signing_secret.is_none() {
+            return HealthReport::unhealthy("WEBHOOK_SIGNING_SECRET_FILE is not configured");
+        }
+        if !self
+            .inner
+            .failed
+            .lock()
+            .is_ok_and(|failed| failed.is_empty())
+        {
+            return HealthReport::degraded("last delivery failed on one or more channels");
         }
 
-        let has_target =
-            self.inner.config.default_url.is_some() || !self.inner.config.channel_urls.is_empty();
-        let has_secret = self.inner.config.signing_secret.is_some();
-
-        if !has_target {
-            return HealthReport::degraded("no WEBHOOK_URL or WEBHOOK_CHANNEL_URLS configured")
-                .with_detail(
-                    "allowed_schemes",
-                    self.inner.config.allowed_schemes.join(","),
-                );
-        }
-
-        if !has_secret {
-            return HealthReport::degraded("WEBHOOK_SIGNING_SECRET_FILE is not configured")
-                .with_detail(
-                    "channel_count",
-                    self.inner.config.channel_urls.len().to_string(),
-                );
-        }
-
-        HealthReport::healthy("signed webhook notifier ready")
+        HealthReport::healthy("local signed webhook notifier ready")
             .with_detail(
                 "default_url_configured",
-                self.inner.config.default_url.is_some().to_string(),
+                config.default_url.is_some().to_string(),
             )
-            .with_detail(
-                "channel_count",
-                self.inner.config.channel_urls.len().to_string(),
-            )
-            .with_detail(
-                "allowed_schemes",
-                self.inner.config.allowed_schemes.join(","),
-            )
+            .with_detail("channel_count", config.channel_urls.len().to_string())
     }
 
     async fn validate_config(&self, config: Option<&Struct>) -> ConfigValidation {
@@ -122,32 +124,49 @@ impl PluginLifecycle for WebhookNotifyPlugin {
             validation = validation.with_error(err.to_string());
         }
 
+        if self.inner.http.is_err() {
+            validation = validation.with_error("HTTP client initialization failed");
+        }
         if let Some(cfg) = config {
-            if cfg.fields.contains_key("signing_secret") {
+            if ["signing_secret", "signingSecret", "WEBHOOK_SIGNING_SECRET"]
+                .iter()
+                .any(|key| cfg.fields.contains_key(*key))
+            {
                 validation = validation.with_error(
                     "inline `signing_secret` is forbidden; configure `signing_secret_file` with a file:// secret path",
                 );
             }
-            if let Some(raw_url) = string_field(cfg, "webhook_url")
-                && let Err(err) = self
-                    .inner
-                    .config
-                    .validate_target_url(raw_url, "webhook_url")
-            {
-                validation = validation.with_error(err.to_string());
+            for key in ["webhook_url", "webhookUrl", "WEBHOOK_URL"] {
+                if cfg.fields.contains_key(key)
+                    && !string_field(cfg, key)
+                        .is_some_and(|url| self.inner.config.validate_target_url(url, key).is_ok())
+                {
+                    validation = validation.with_error("invalid webhook destination");
+                }
             }
-            if let Some(secret_file) = string_field(cfg, "signing_secret_file")
-                && !secret_file.starts_with("file://")
-            {
-                validation = validation.with_warning(
-                    "`signing_secret_file` should use an explicit file:// secret URI",
-                );
+            for key in [
+                "signing_secret_file",
+                "signingSecretFile",
+                "private_ca_file",
+                "privateCaFile",
+                "WEBHOOK_SIGNING_SECRET_FILE",
+                "WEBHOOK_PRIVATE_CA_FILE",
+            ] {
+                if cfg.fields.contains_key(key)
+                    && !string_field(cfg, key).is_some_and(|path| file_path(path, key).is_ok())
+                {
+                    validation =
+                        validation.with_error(format!("{key} requires an absolute file:// URI"));
+                }
             }
         }
 
         if self.inner.config.signing_secret.is_none()
             && config
-                .and_then(|c| string_field(c, "signing_secret_file"))
+                .and_then(|c| {
+                    string_field(c, "signing_secret_file")
+                        .or_else(|| string_field(c, "signingSecretFile"))
+                })
                 .is_none()
         {
             validation = validation.with_warning(
@@ -174,6 +193,8 @@ impl NotificationsPluginService for WebhookNotifyPlugin {
                     "library.sync_failed".to_owned(),
                     "watch_together.invite".to_owned(),
                     "plugin.health_degraded".to_owned(),
+                    "sync.conflict".to_owned(),
+                    "playback.failed".to_owned(),
                     "system.alert".to_owned(),
                     "*".to_owned(),
                 ],
@@ -187,7 +208,7 @@ impl NotificationsPluginService for WebhookNotifyPlugin {
 
     async fn send_notification<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, SendNotificationRequest>,
     ) -> ServiceResult<impl Encodable<SendNotificationResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
@@ -213,18 +234,29 @@ impl NotificationsPluginService for WebhookNotifyPlugin {
             .map_err(ConnectError::invalid_argument)?
             .ok_or_else(|| ConnectError::failed_precondition("no webhook target URL configured"))?;
 
-        let target_url = self
+        let config = &self.inner.config;
+        config
+            .validate()
+            .map_err(|_| ConnectError::permission_denied("invalid webhook destination policy"))?;
+        let http = self
             .inner
-            .config
-            .validate_target_url(raw_url, "target_url")
-            .map_err(|err| ConnectError::permission_denied(err.to_string()))?;
-
-        let http = self.http_client()?;
-        let response = webhook::deliver_webhook(http, &target_url, secret, &req)
-            .await
-            .map_err(map_error)?;
-
-        Ok(Response::new(response))
+            .http
+            .as_ref()
+            .map_err(|_| ConnectError::failed_precondition("HTTP client unavailable"))?;
+        let event = webhook::prepare(secret, &req).map_err(|err| match err {
+            WebhookDeliveryError::Invalid(msg) => ConnectError::invalid_argument(msg),
+            WebhookDeliveryError::Serialization(_) => {
+                ConnectError::internal("cannot prepare webhook")
+            }
+        })?;
+        let budget = ctx
+            .time_remaining()
+            .map_or(config.request_timeout, |remaining| {
+                remaining.min(config.request_timeout)
+            });
+        let result = delivery::deliver(http, config, raw_url, event, budget).await;
+        self.record_result(&req.target_channel, result.is_ok());
+        result.map(Response::new)
     }
 }
 
@@ -265,13 +297,8 @@ fn build_manifest(config: &WebhookNotifyConfig) -> PluginManifest {
     })
 }
 
-fn map_error(err: WebhookDeliveryError) -> ConnectError {
-    match err {
-        WebhookDeliveryError::Serialization(msg) => ConnectError::internal(msg),
-        WebhookDeliveryError::RateLimited(msg) => ConnectError::resource_exhausted(msg),
-        WebhookDeliveryError::Delivery(msg) => ConnectError::unavailable(msg),
-    }
-}
+#[cfg(test)]
+mod tests;
 
 fn string_field<'a>(cfg: &'a Struct, key: &str) -> Option<&'a str> {
     match cfg.fields.get(key).and_then(|v| v.kind.as_ref()) {

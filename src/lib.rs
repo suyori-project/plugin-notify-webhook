@@ -4,6 +4,8 @@
 #![warn(missing_docs)]
 
 pub mod config;
+mod delivery;
+mod policy;
 pub mod service;
 pub mod webhook;
 
@@ -24,9 +26,16 @@ pub use webhook::{
 ///
 /// Suitable for mounting in-process inside `plugin-runner` or testing in memory.
 pub fn build_router(config: WebhookNotifyConfig) -> Router {
-    let plugin = WebhookNotifyPlugin::new(config);
+    build_server(config).into_router()
+}
+
+/// Assemble the category service and lifecycle for a standalone or multiplexed server.
+pub fn build_server(config: WebhookNotifyConfig) -> PluginServer {
+    server(WebhookNotifyPlugin::new(config))
+}
+
+fn server(plugin: WebhookNotifyPlugin) -> PluginServer {
     let shared = Arc::new(plugin.clone());
     PluginServer::with_lifecycle(plugin)
         .register(|router| NotificationsPluginServiceExt::register(shared, router))
-        .into_router()
 }
