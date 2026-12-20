@@ -1,39 +1,56 @@
-# Suyori Signed Webhook Notification Plugin
+# Suyori signed webhook notifications
 
-> **Status:** Pre-alpha plugin — paused pending Milestone 1. Verified against loopback mocks only; bounded receiver response reading, retry/backoff, and IP-range SSRF filtering are tracked for post-Milestone 1. See [issue #1](https://github.com/suyori-project/plugin-notify-webhook/issues/1) and the [Suyori Roadmap](https://github.com/orgs/suyori-project/projects/1).
+This [Suyori](https://github.com/suyori-project) plugin turns `SendNotification` calls into HMAC-SHA256 signed JSON deliveries. The standalone server exposes [PluginService and NotificationsPluginService](https://github.com/suyori-project/contracts) on a trusted internal network.
 
-Official generic HTTP webhook notification plugin for [Suyori](https://github.com/suyori-project), licensed under `AGPL-3.0-or-later`.
+The [container test](tests/container.py) exercises delivery to an isolated HTTPS receiver. Core event dispatch and the full deployment have [separate end-to-end coverage requirements](https://github.com/suyori-project/deploy/issues/10).
 
-`suyori-plugin-notify-webhook` translates `NotificationsPluginService` requests into structured JSON webhook deliveries authenticated with HMAC-SHA256 signatures across `Anime`, `Show`, and `Movie` events.
+## Configure a receiver
 
-## Capabilities
+Mount a nonempty signing key as a text file. Configure the destination and allowlist on the plugin process. Keep credentials out of URLs.
 
-- **Signed JSON Webhooks**: Sends structured JSON event payloads signed with `X-Suyori-Signature-256: sha256=<hex>` using an HMAC-SHA256 key loaded exclusively from a `file://` secret path.
-- **Named Channel Routing**: Supports a default destination (`WEBHOOK_URL`) plus an optional named channel map (`WEBHOOK_CHANNEL_URLS`) so target channels resolve only to operator-configured endpoints.
-- **Scheme & Host Allowlisting**: Enforces an explicit URL scheme allowlist (default `https` only) and optional host allowlist (exact hostnames or `*.domain` wildcards), with HTTP redirects disabled.
-- **Delivery Correlation**: Propagates `X-Suyori-Event-Id` and `X-Suyori-Event-Type` headers and returns `delivered` and `provider_message_id`.
+```text
+WEBHOOK_URL=https://hooks.example.org/events
+WEBHOOK_ALLOWED_HOSTS=hooks.example.org
+WEBHOOK_SIGNING_SECRET_FILE=file:///run/secrets/webhook-signing
+```
 
-## Configuration
+Callers select a logical channel. Only operators configure endpoints. An empty channel selects `WEBHOOK_URL`. To use only named channels, omit the default URL and set `WEBHOOK_CHANNEL_URLS`.
 
-| Environment Variable | Required | Description |
-| --- | --- | --- |
-| `SUYORI_LISTEN_ADDR` | No | Listen address (default `0.0.0.0:8081`) |
-| `WEBHOOK_URL` | Conditional | Default webhook target URL (required unless only channel mappings are used) |
-| `WEBHOOK_CHANNEL_URLS` | No | Optional channel map as JSON (`{"alerts":"https://..."}`) or comma-separated `channel=url` pairs |
-| `WEBHOOK_SIGNING_SECRET_FILE` | Yes (for sending) | `file://` path to the HMAC-SHA256 signing secret |
-| `WEBHOOK_ALLOWED_SCHEMES` | No | Comma-separated permitted URL schemes (default `https`) |
-| `WEBHOOK_ALLOWED_HOSTS` | No | Optional comma-separated allowed hosts (exact or `*.example.com`) |
-| `WEBHOOK_TIMEOUT_MS` | No | Outbound HTTP request timeout in milliseconds (default `10000`) |
+| Setting | Behavior |
+| --- | --- |
+| `SUYORI_LISTEN_ADDR` | Standalone listen address, default `0.0.0.0:8081` |
+| `WEBHOOK_CHANNEL_URLS` | JSON map such as `{"alerts":"https://hooks.example.org/alerts"}` or comma-separated `channel=url` pairs |
+| `WEBHOOK_ALLOWED_HOSTS` | Optional additional host restrictions, comma-separated exact names or `*.example.org` patterns |
+| `WEBHOOK_ALLOWED_SCHEMES` | Defaults to `https`. Enabling `http` permits unencrypted public delivery |
+| `WEBHOOK_TIMEOUT_MS` | Total delivery budget across DNS, retries and receipts, 1–60000 ms, default 10000. A shorter RPC deadline takes precedence |
+| `WEBHOOK_PRIVATE_CA_FILE` | Optional `file:///` URI for one PEM trust root. Enables private-only delivery |
 
-## Documentation & Contracts
+By default each connection requires a public destination. The HTTP connector checks all addresses returned by the system resolver and connects directly to the checked addresses. It refuses special-purpose ranges, mixed public and private answers, redirects, URL user information and fragments. Proxy settings are ignored.
 
-- Operator setup and deployment guides: [`suyori-project/docs`](https://github.com/suyori-project/docs)
-- Wire contracts (`PluginService`, `NotificationsPluginService`): [`suyori-project/contracts`](https://github.com/suyori-project/contracts)
+For a private HTTPS receiver, supply `WEBHOOK_PRIVATE_CA_FILE`, set `WEBHOOK_ALLOWED_HOSTS` to one exact DNS name and keep the default HTTPS scheme. Every channel must use that name. All DNS answers must be IPv4 addresses in [RFC 1918](https://www.rfc-editor.org/rfc/rfc1918) space. Only the supplied trust root is used. Hostname verification stays enabled. Loopback, link-local and IP literals remain blocked in this mode.
 
-## Building and Testing
+## Verify deliveries
 
-```bash
+Read the raw POST body and compare the HMAC-SHA256 tag in `X-Suyori-Signature-256` (`sha256=<lowercase hex>`) using a constant-time comparison. The plugin trims surrounding whitespace from the key file. Verify the signature before parsing the JSON or acting on the event.
+
+The [payload](src/webhook.rs) includes the schema `suyori.webhook.v1`, event ID, type, title, body, channel, timestamp, optional image URL and metadata. The serialized payload is limited to 64 KiB with at most 128 metadata entries. `X-Suyori-Event-Id` and `X-Suyori-Event-Type` mirror the signed fields. IDs and types must use visible ASCII without spaces, up to 256 bytes each.
+
+Supply a stable `event_id` for durable retries and deduplicate deliveries by signed event ID. The plugin sends that ID in `Idempotency-Key`. An omitted ID gets a random value scoped to one RPC. Transport failures, HTTP 429 and 5xx responses allow up to three attempts with identical bytes and delays of 100 ms and 200 ms. A longer [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after) takes precedence. When the delay exceeds the remaining budget, the caller receives the retry hint with the RPC error.
+
+Return a 2xx response to acknowledge delivery. For an optional receipt, send `X-Message-Id` or a JSON `provider_message_id`. An unreadable, oversized or stalled receipt falls back to the event ID. The plugin buffers at most 16 KiB of receipt data for up to 500 ms. Other response bodies are discarded.
+
+## Run checks
+
+`GET /healthz` and the health RPC report local readiness without posting a probe. Missing configuration is unhealthy. A delivery failure degrades health until that channel succeeds.
+
+```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+cargo deny check
+python3 -B tests/container.py
 ```
+
+The container test requires OpenSSL and Docker or `CONTAINER_RUNTIME=podman`. It creates an internal network and temporary credentials, then checks DNS rejection, certificate verification, retries, signatures and delivery after restart.
+
+Licensed under [AGPL-3.0-or-later](LICENSE).

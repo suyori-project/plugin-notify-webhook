@@ -10,5 +10,18 @@ jobs:
   rust:
     uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
 
+  container:
+    name: Container conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the production image and verify isolated HTTPS delivery
+        run: python3 -B tests/container.py
+
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

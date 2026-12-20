@@ -3,3 +3,5 @@ target/
 .github/
 tests/
 *.log
+.ruff_cache/
+**/__pycache__/

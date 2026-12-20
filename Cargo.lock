@@ -1471,7 +1471,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "suyori-contracts"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=49a653e6f122072f9696fdc435bbb627a40523fa#49a653e6f122072f9696fdc435bbb627a40523fa"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -1485,18 +1485,21 @@ name = "suyori-plugin-notify-webhook"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
+ "getrandom 0.4.4",
  "hmac",
  "http",
+ "httpdate",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "suyori-contracts",
  "suyori-plugin-sdk",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "url",
 ]
@@ -1504,7 +1507,7 @@ dependencies = [
 [[package]]
 name = "suyori-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=49a653e6f122072f9696fdc435bbb627a40523fa#49a653e6f122072f9696fdc435bbb627a40523fa"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
 dependencies = [
  "axum",
  "buffa",
